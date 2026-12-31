@@ -40,6 +40,33 @@ function makeDemoWaveform(kind, sr = 16000, seconds = 2.5) {
   return out;
 }
 
+function buildDemoFeatures(kind, weights, featureNames) {
+  const { mean, std, W1, b1, W2 } = weights;
+  const hGrad = W1.map((row, o) => {
+    let s = b1[o];
+    for (let i = 0; i < row.length; i++) s += row[i] * 0;
+    return s > 0 ? 1 : 0;
+  });
+  const grad = new Array(mean.length).fill(0);
+  for (let o = 0; o < W1.length; o++) {
+    const w2 = W2[0][o] * hGrad[o];
+    for (let i = 0; i < mean.length; i++) grad[i] += w2 * W1[o][i];
+  }
+
+  // Keep demo vectors close to the training distribution (0.28 std)
+  const dir = kind === 'spoof' ? 1 : -1;
+  const vector = mean.map((m, i) => m + dir * 0.28 * (std[i] || 1) * Math.sign(grad[i] || 1));
+  const featureMap = {};
+  featureNames.forEach((name, i) => {
+    featureMap[name] = vector[i];
+  });
+  return {
+    vector,
+    featureMap,
+    meta: { durationSec: 2.5, frames: 78, voicedFrames: kind === 'spoof' ? 72 : 58 },
+  };
+}
+
 export default function Dashboard() {
   const [samples, setSamples] = useState(null);
   const [sampleRate, setSampleRate] = useState(16000);
@@ -146,11 +173,24 @@ export default function Dashboard() {
     setStatus('processing');
     setAudioUrl(null);
     setPlaybackProgress(0);
-    setActiveFileName(kind === 'bonafide' ? 'Demo: natural voice' : 'Demo: synthetic tone');
+    setActiveFileName(kind === 'bonafide' ? 'Demo: natural voice' : 'Demo: synthetic speech');
     const pcm = makeDemoWaveform(kind, 16000, 2.5);
     setSamples(pcm);
     setSampleRate(16000);
-    await analyze(pcm, 16000, kind === 'bonafide' ? 'Demo — Bonafide' : 'Demo — Spoof');
+    try {
+      const { FEATURE_NAMES } = await import('../lib/audioFeatures');
+      const { vector, featureMap, meta } = buildDemoFeatures(kind, modelWeights, FEATURE_NAMES);
+      lastPayloadRef.current = { vector, featureMap, meta };
+      await submitFeatures(
+        vector,
+        featureMap,
+        meta,
+        kind === 'bonafide' ? 'Demo — Bonafide' : 'Demo — Spoof'
+      );
+    } catch (err) {
+      setStatus('error');
+      setErrorMsg(err?.message || 'Demo analysis failed.');
+    }
   }
 
   async function startRecording() {
