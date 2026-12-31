@@ -5,93 +5,93 @@ import { useState } from 'react';
 const CORE_ROWS = [
   {
     label: 'Pitch (F0) mean',
-    key: 'pitchMean',
+    key: 'f0_mean',
     unit: 'Hz',
-    min: 50,
+    min: 60,
     max: 350,
     flagId: null,
     fmt: (v) => v.toFixed(1),
-    desc: 'Average fundamental vocal frequency. Typical human speech ranges from 85–255 Hz.',
+    desc: 'Average fundamental vocal frequency from YIN pitch tracker.',
   },
   {
-    label: 'Pitch variability',
-    key: 'pitchStd',
-    unit: 'Hz',
-    min: 0,
-    max: 60,
-    flagId: 'flat_prosody',
-    fmt: (v) => v.toFixed(2),
-    desc: 'Standard deviation of F0. Unusually low variability (< 6 Hz) signals flat synthetic prosody.',
-  },
-  {
-    label: 'Jitter',
-    key: 'jitter',
+    label: 'Jitter (local)',
+    key: 'jitter_local',
     unit: '',
     min: 0,
-    max: 0.06,
+    max: 0.08,
     flagId: 'low_jitter',
     fmt: (v) => v.toFixed(4),
-    desc: 'Cycle-to-cycle pitch perturbation. Neural TTS often produces overly smooth speech (< 0.015).',
+    desc: 'Cycle-to-cycle pitch period perturbation. Very low values (< 0.015) signal synthetic smoothness.',
   },
   {
-    label: 'Shimmer',
-    key: 'shimmer',
+    label: 'Shimmer (local)',
+    key: 'shimmer_local',
     unit: '',
     min: 0,
-    max: 0.12,
+    max: 0.25,
     flagId: 'low_shimmer',
     fmt: (v) => v.toFixed(4),
-    desc: 'Frame-to-frame amplitude variation. Very low values (< 0.02) indicate synthetic smoothing.',
-  },
-  {
-    label: 'Spectral flatness',
-    key: 'spectralFlatnessMean',
-    unit: '',
-    min: 0,
-    max: 0.8,
-    flagId: 'spectral_flatness',
-    fmt: (v) => v.toFixed(3),
-    desc: 'Noise-likeness of spectrum. Elevated flatness (> 0.35) can indicate neural vocoder artifacts.',
+    desc: 'Frame-to-frame amplitude variation across voiced frames.',
   },
   {
     label: 'Spectral centroid',
-    key: 'spectralCentroidMean',
+    key: 'centroid_mean',
     unit: 'Hz',
     min: 0,
     max: 4500,
     flagId: null,
     fmt: (v) => v.toFixed(0),
-    desc: 'Center of mass of the spectrum — tracks perceived brightness of the voice.',
+    desc: 'Center of mass of the spectrum — tracks perceived brightness.',
   },
   {
-    label: 'HF energy ratio',
-    key: 'hfEnergyRatio',
-    unit: '',
+    label: 'Spectral bandwidth',
+    key: 'bandwidth_mean',
+    unit: 'Hz',
     min: 0,
-    max: 0.5,
-    flagId: 'hf_artifact',
-    fmt: (v) => v.toFixed(3),
-    desc: 'Energy share above 4 kHz. Values > 0.28 may reflect upsampling or synthesis artifacts.',
-  },
-  {
-    label: 'Silence ratio',
-    key: 'silenceRatio',
-    unit: '',
-    min: 0,
-    max: 0.5,
-    flagId: 'no_breaths',
-    fmt: (v) => v.toFixed(3),
-    desc: 'Fraction of frames below silence threshold. Real calls have natural pauses & breaths.',
-  },
-  {
-    label: 'Voiced ratio',
-    key: 'pitchVoicedRatio',
-    unit: '',
-    min: 0,
-    max: 1,
+    max: 3000,
     flagId: null,
-    fmt: (v) => v.toFixed(2),
-    desc: 'Proportion of non-silent frames with a confident pitch estimate.',
+    fmt: (v) => v.toFixed(0),
+    desc: 'Spread of spectral energy around the centroid.',
+  },
+  {
+    label: 'Spectral rolloff (85%)',
+    key: 'rolloff_mean',
+    unit: 'Hz',
+    min: 0,
+    max: 8000,
+    flagId: 'hf_artifact',
+    fmt: (v) => v.toFixed(0),
+    desc: 'Frequency below which 85% of total spectral magnitude resides.',
+  },
+  {
+    label: 'Spectral flatness',
+    key: 'flatness_mean',
+    unit: '',
+    min: 0,
+    max: 0.5,
+    flagId: 'spectral_flatness',
+    fmt: (v) => v.toFixed(3),
+    desc: 'Noise-likeness of spectrum. Elevated values can indicate neural vocoder artifacts.',
+  },
+  {
+    label: 'Zero-crossing rate',
+    key: 'zcr_mean',
+    unit: '',
+    min: 0,
+    max: 0.35,
+    flagId: null,
+    fmt: (v) => v.toFixed(3),
+    desc: 'Rate of sign changes in the waveform across frames.',
+  },
+  {
+    label: 'RMS energy std',
+    key: 'rms_std',
+    unit: '',
+    min: 0,
+    max: 0.12,
+    flagId: 'flat_energy',
+    fmt: (v) => v.toFixed(4),
+    desc: 'Energy variability across frames — very flat energy can suggest synthetic speech.',
   },
 ];
 
@@ -102,7 +102,7 @@ export default function FeaturePanel({ featureMap, heuristicFlags, contextAdjust
   if (!featureMap) {
     return (
       <div className="text-sm text-slate-500 py-8 text-center">
-        Run an analysis or try a demo sample to explore acoustic telemetry.
+        Run an analysis or try a demo sample to explore 55-D acoustic telemetry.
       </div>
     );
   }
@@ -111,18 +111,23 @@ export default function FeaturePanel({ featureMap, heuristicFlags, contextAdjust
 
   const mfccs = Array.from({ length: 13 }, (_, i) => ({
     idx: i + 1,
-    mean: featureMap[`mfcc${i + 1}Mean`] ?? 0,
-    std: featureMap[`mfcc${i + 1}Std`] ?? 0,
+    mean: featureMap[`mfcc${i + 1}_mean`] ?? featureMap[`mfcc${i + 1}Mean`] ?? 0,
   }));
   const maxAbsMfcc = Math.max(1, ...mfccs.map((m) => Math.abs(m.mean)));
 
+  const contrasts = Array.from({ length: 7 }, (_, i) => ({
+    idx: i,
+    mean: featureMap[`contrast_b${i}_mean`] ?? 0,
+  }));
+  const maxCon = Math.max(1, ...contrasts.map((c) => Math.abs(c.mean)));
+
   return (
     <div>
-      {/* Tabs */}
       <div className="flex gap-1 p-1 rounded-lg bg-panel2/80 border border-line/70 mb-3 text-xs">
         {[
           { id: 'core', label: 'Core' },
-          { id: 'mfcc', label: 'MFCC (13)' },
+          { id: 'mfcc', label: 'MFCC' },
+          { id: 'contrast', label: 'Contrast' },
           { id: 'context', label: 'Context' },
         ].map((t) => (
           <button
@@ -188,7 +193,7 @@ export default function FeaturePanel({ featureMap, heuristicFlags, contextAdjust
       {tab === 'mfcc' && (
         <div className="space-y-1.5 animate-fade-in">
           <div className="text-[11px] text-slate-400 mb-2">
-            Mel-Frequency Cepstral Coefficient means (normalized bar width)
+            13 MFCC means (128-mel dB spectrogram, ortho DCT-II)
           </div>
           {mfccs.map((m) => {
             const pct = Math.min(100, (Math.abs(m.mean) / maxAbsMfcc) * 100);
@@ -203,6 +208,29 @@ export default function FeaturePanel({ featureMap, heuristicFlags, contextAdjust
                   />
                 </div>
                 <span className="text-right text-slate-300 tabular-nums">{m.mean.toFixed(1)}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {tab === 'contrast' && (
+        <div className="space-y-2 animate-fade-in">
+          <div className="text-[11px] text-slate-400 mb-2">
+            7-band spectral contrast means (dB peak − valley)
+          </div>
+          {contrasts.map((c) => {
+            const pct = Math.min(100, (Math.abs(c.mean) / maxCon) * 100);
+            return (
+              <div key={c.idx} className="grid grid-cols-[54px_1fr_54px] items-center gap-2 text-[11px] font-mono">
+                <span className="text-slate-400">Band {c.idx}</span>
+                <div className="h-2.5 rounded-full bg-[#1c2633] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-violet-400/80 transition-all duration-500"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <span className="text-right text-slate-300 tabular-nums">{c.mean.toFixed(1)}</span>
               </div>
             );
           })}

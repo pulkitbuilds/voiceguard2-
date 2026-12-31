@@ -104,7 +104,7 @@ export default function RiskGauge({ score, level, color, summary, spoofProbabili
         <div className="w-full pt-3 mt-1 border-t border-line/70 space-y-2.5">
           <div>
             <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-              <span>ML classifier (65% wt)</span>
+              <span>SE-ResNet-18 (80% wt)</span>
               <span className="font-mono text-slate-200">{mlPct}%</span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-panel2 overflow-hidden">
@@ -116,7 +116,7 @@ export default function RiskGauge({ score, level, color, summary, spoofProbabili
           </div>
           <div>
             <div className="flex justify-between text-[11px] text-slate-400 mb-1">
-              <span>Heuristic rules (35% wt)</span>
+              <span>Heuristic rules (20% wt)</span>
               <span className="font-mono text-slate-200">{heuristicPoints} / 60 pts</span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-panel2 overflow-hidden">
