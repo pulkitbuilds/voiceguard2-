@@ -38,7 +38,12 @@ export async function POST(req) {
     return NextResponse.json({ error: `Classifier error: ${err.message}` }, { status: 500 });
   }
 
-  const risk = scoreRisk(classifierResult.spoofProbability, featureMap, context || {});
+  const risk = scoreRisk(
+    classifierResult.spoofProbability,
+    featureMap,
+    context || {},
+    { threshold: classifierResult.threshold }
+  );
 
   const record = {
     id: `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,

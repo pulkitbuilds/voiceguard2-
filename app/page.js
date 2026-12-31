@@ -632,6 +632,9 @@ export default function Dashboard() {
             color={risk?.color}
             summary={risk?.summary}
             spoofProbability={risk?.spoofProbability}
+            calibratedMlScore={risk?.calibratedMlScore}
+            threshold={risk?.threshold}
+            modelDecision={risk?.modelDecision}
             heuristicPoints={risk?.heuristicPoints}
           />
         </section>

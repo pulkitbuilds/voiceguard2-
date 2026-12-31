@@ -8,7 +8,17 @@ const COLOR_HEX = {
   danger: '#f87171',
 };
 
-export default function RiskGauge({ score, level, color, summary, spoofProbability, heuristicPoints }) {
+export default function RiskGauge({
+  score,
+  level,
+  color,
+  summary,
+  spoofProbability,
+  calibratedMlScore,
+  threshold,
+  modelDecision,
+  heuristicPoints,
+}) {
   const target = Math.max(0, Math.min(100, score ?? 0));
   const [displayScore, setDisplayScore] = useState(target);
 
@@ -105,13 +115,25 @@ export default function RiskGauge({ score, level, color, summary, spoofProbabili
           <div>
             <div className="flex justify-between text-[11px] text-slate-400 mb-1">
               <span>SE-ResNet-18 (80% wt)</span>
-              <span className="font-mono text-slate-200">{mlPct}%</span>
+              <span className="font-mono text-slate-200">
+                {typeof calibratedMlScore === 'number' ? `${calibratedMlScore}/100` : `${mlPct}%`}
+              </span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-panel2 overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
-                style={{ width: `${mlPct}%`, backgroundColor: hex }}
+                style={{
+                  width: `${typeof calibratedMlScore === 'number' ? calibratedMlScore : mlPct}%`,
+                  backgroundColor: hex,
+                }}
               />
+            </div>
+            <div className="flex justify-between text-[10px] font-mono text-slate-500 mt-1">
+              <span>raw prob {mlPct}%</span>
+              <span>
+                thr {typeof threshold === 'number' ? `${(threshold * 100).toFixed(1)}%` : '74.6%'}
+                {modelDecision ? ` → ${modelDecision}` : ''}
+              </span>
             </div>
           </div>
           <div>
