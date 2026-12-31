@@ -1,661 +1,379 @@
-# scripts/extract_features.py
-#
-# Python training-time implementation of lib/audioFeatures.js.
-# IMPORTANT: Keep this implementation in sync with the JS extractor.
+"""55-feature acoustic extractor matching research_feat55_2021_(1).ipynb.
 
+Provides:
+- Audio loading & preprocessing (pre-emphasis, silence trim, crop/wrap-pad to 64000, peak norm)
+- CPU reference extractor (`extract_features_55`) using librosa + pyin
+- Batched PyTorch GPU extractor (`GPUFeatureExtractor`) using STFT, mel/MFCC,
+  spectral stats, spectral contrast, ZCR, RMS, and a batched YIN pitch tracker
+  for F0 / jitter / shimmer (or exact CPU pyin when `f0_backend='pyin'`).
+"""
+
+import math
 import numpy as np
-from scipy.fft import rfft, rfftfreq
-from scipy.fftpack import dct as scipy_dct
+import soundfile as sf
+import librosa
+import scipy.fft
+from joblib import Parallel, delayed
 
+import torch
+import torch.nn.functional as F
 
-FRAME_SIZE = 1024
-HOP_SIZE = 512
+SR = 16_000
+TARGET_LEN = 64_000
 N_MFCC = 13
-N_MEL = 26
-SILENCE_RMS = 0.008
+
+FEATURE_NAMES = (
+    [f"mfcc{i + 1}_mean" for i in range(N_MFCC)] +       # 13
+    [f"mfcc{i + 1}_std"  for i in range(N_MFCC)] +       # 13 -> 26
+    ["centroid_mean", "centroid_std",
+     "bandwidth_mean", "bandwidth_std",
+     "rolloff_mean", "rolloff_std",
+     "flatness_mean", "flatness_std"] +                  # 8  -> 34
+    [f"contrast_b{i}_mean" for i in range(7)] +          # 7  -> 41
+    [f"contrast_b{i}_std"  for i in range(7)] +          # 7  -> 48
+    ["zcr_mean", "zcr_std", "rms_mean", "rms_std"] +     # 4  -> 52
+    ["jitter_local", "shimmer_local", "f0_mean"]         # 3  -> 55
+)
+N_FEATURES = len(FEATURE_NAMES)
+assert N_FEATURES == 55, f"Expected 55 features, got {N_FEATURES}"
+
+FMIN = float(librosa.note_to_hz("C2"))
+FMAX = float(librosa.note_to_hz("C7"))
 
 
-FEATURE_NAMES = [
-    "spectralCentroidMean",
-    "spectralCentroidStd",
-    "spectralFlatnessMean",
-    "spectralFlatnessStd",
-    "spectralRolloffMean",
-    "spectralRolloffStd",
-    "spectralBandwidthMean",
-    "spectralBandwidthStd",
-    "zcrMean",
-    "zcrStd",
-    "rmsMean",
-    "rmsStd",
-    *[f"mfcc{i + 1}Mean" for i in range(N_MFCC)],
-    *[f"mfcc{i + 1}Std" for i in range(N_MFCC)],
-    "pitchMean",
-    "pitchStd",
-    "pitchVoicedRatio",
-    "jitter",
-    "shimmer",
-    "hfEnergyRatio",
-    "silenceRatio",
-]
+def load_raw_audio(path, target_sr=SR):
+    """Load raw audio using soundfile first, falling back to librosa if necessary."""
+    try:
+        y, sr = sf.read(path, dtype="float32")
+        if y.ndim > 1:
+            y = y.mean(axis=1)  # Convert stereo to mono
+    except Exception:
+        y, sr = librosa.load(path, sr=None, mono=True)
+
+    if sr != target_sr:
+        y = librosa.resample(y, orig_sr=sr, target_sr=target_sr)
+    return y.astype(np.float32)
 
 
-def hamming_window(size):
-    return 0.54 - 0.46 * np.cos(
-        (2 * np.pi * np.arange(size)) / (size - 1)
-    )
+def preprocess_audio(y, is_train=False, target_len=TARGET_LEN, alpha=0.97, top_db=40):
+    """Pre-emphasis filtering, silence trimming, length normalization, and peak scaling."""
+    # Pre-emphasis filter
+    y = np.concatenate([[y[0]], y[1:] - alpha * y[:-1]])
+
+    # Silence trimming
+    intervals = librosa.effects.split(y=y, top_db=top_db)
+    if len(intervals):
+        trimmed = np.concatenate([y[s:e] for s, e in intervals])
+        if len(trimmed) > 1000:
+            y = trimmed
+
+    # Fixed-length cropping / padding
+    n = len(y)
+    if n >= target_len:
+        start = np.random.randint(0, n - target_len + 1) if is_train else (n - target_len) // 2
+        y = y[start:start + target_len]
+    else:
+        y = np.pad(y, (0, target_len - n), mode="wrap")
+
+    # Peak normalization
+    return (y / (np.max(np.abs(y)) + 1e-7)).astype(np.float32)
 
 
-def frame_signal(samples):
-    frames = []
+def extract_features_55(y, sr=SR, n_fft=1024, hop=256):
+    """CPU reference: STFT shared extraction + voice quality features yielding 55 parameters."""
+    S_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+    mel = librosa.feature.melspectrogram(S=S_mag ** 2, sr=sr, n_mels=128, fmin=20, fmax=8000)
+    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel), n_mfcc=N_MFCC)
 
-    for start in range(
-        0,
-        max(1, len(samples) - FRAME_SIZE + 1),
-        HOP_SIZE,
-    ):
-        if start + FRAME_SIZE <= len(samples):
-            frames.append(samples[start:start + FRAME_SIZE])
+    cen = librosa.feature.spectral_centroid(S=S_mag, sr=sr)
+    bw  = librosa.feature.spectral_bandwidth(S=S_mag, sr=sr)
+    ro  = librosa.feature.spectral_rolloff(S=S_mag, sr=sr)
+    fl  = librosa.feature.spectral_flatness(S=S_mag)
+    con = librosa.feature.spectral_contrast(S=S_mag, sr=sr, n_bands=6, fmin=100)
+    zcr = librosa.feature.zero_crossing_rate(y, frame_length=n_fft, hop_length=hop)
+    rms = librosa.feature.rms(S=S_mag, frame_length=n_fft)
 
-    # IMPORTANT:
-    # Match JS behavior: pad a short clip to one frame.
-    if len(frames) == 0 and len(samples) > 0:
-        padded = np.zeros(FRAME_SIZE, dtype=np.float64)
-        padded[:len(samples)] = samples
-        frames.append(padded)
+    # Pitch tracking (F0), jitter, and shimmer
+    f0, _, _ = librosa.pyin(y, fmin=FMIN, fmax=FMAX, sr=sr, frame_length=n_fft, hop_length=hop)
 
-    return frames
+    f0_mean, jitter, shimmer = 0.0, 0.0, 0.0
+    if f0 is not None:
+        min_len = min(len(f0), rms.shape[1])
+        f0_slice = f0[:min_len]
+        rms_slice = rms[0, :min_len]
 
+        voiced_mask = ~np.isnan(f0_slice)
+        voiced_f0 = f0_slice[voiced_mask]
 
-def hz_to_mel(hz):
-    return 2595.0 * np.log10(1.0 + hz / 700.0)
+        if len(voiced_f0) > 1:
+            f0_mean = float(np.mean(voiced_f0))
+            periods = 1.0 / voiced_f0
+            jitter = float(np.mean(np.abs(np.diff(periods))) / (np.mean(periods) + 1e-7))
 
+            rms_voiced = rms_slice[voiced_mask]
+            if len(rms_voiced) > 1 and np.mean(rms_voiced) > 1e-7:
+                shimmer = float(np.mean(np.abs(np.diff(rms_voiced))) / (np.mean(rms_voiced) + 1e-7))
 
-def mel_to_hz(mel):
-    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+    ms = lambda a: [float(a.mean()), float(a.std())]
 
-
-def build_mel_filterbank(n_mel, n_fft_bins, sample_rate):
-    f_min = 0.0
-    f_max = sample_rate / 2.0
-
-    mel_min = hz_to_mel(f_min)
-    mel_max = hz_to_mel(f_max)
-
-    mel_points = np.linspace(
-        mel_min,
-        mel_max,
-        n_mel + 2
-    )
-
-    hz_points = mel_to_hz(mel_points)
-
-    # Match JS:
-    # floor(((nFftBins * 2 - 1) * hz) / sampleRate)
-    bins = np.floor(
-        ((n_fft_bins * 2 - 1) * hz_points) / sample_rate
-    ).astype(int)
-
-    filters = []
-
-    for m in range(1, n_mel + 1):
-        filt = np.zeros(n_fft_bins, dtype=np.float64)
-
-        left = bins[m - 1]
-        center = bins[m]
-        right = bins[m + 1]
-
-        if center > left:
-            for k in range(left, center):
-                if 0 <= k < n_fft_bins:
-                    filt[k] = (k - left) / (center - left)
-
-        if right > center:
-            for k in range(center, right):
-                if 0 <= k < n_fft_bins:
-                    filt[k] = (right - k) / (right - center)
-
-        filters.append(filt)
-
-    return filters
+    v = np.concatenate([
+        mfcc.mean(axis=1),          # 13
+        mfcc.std(axis=1),           # 13
+        ms(cen),                    # 2
+        ms(bw),                     # 2
+        ms(ro),                     # 2
+        ms(fl),                     # 2
+        con.mean(axis=1),           # 7
+        con.std(axis=1),            # 7
+        ms(zcr),                    # 2
+        ms(rms),                    # 2
+        [jitter, shimmer, f0_mean], # 3
+    ]).astype(np.float32)
+    return v
 
 
-def estimate_pitch(frame, sample_rate, min_hz=70, max_hz=400):
-    n = len(frame)
-
-    max_lag = int(sample_rate / min_hz)
-    min_lag = int(sample_rate / max_hz)
-
-    energy = np.sum(frame * frame)
-
-    if energy < 1e-9:
+def file_to_features(path):
+    """Single-file CPU reference extraction returning a 55-D float32 array or None."""
+    try:
+        v = extract_features_55(preprocess_audio(load_raw_audio(path), is_train=False))
+        return v if (v is not None and len(v) == N_FEATURES and np.isfinite(v).all()) else None
+    except Exception:
         return None
 
-    best_lag = -1
-    best_val = 0.0
 
-    upper = min(max_lag, n - 1)
+def _pyin_vq_np(y, rms_row, sr=SR, n_fft=1024, hop=256):
+    """Exact original pyin-based (jitter, shimmer, f0_mean) for one utterance (CPU)."""
+    f0, _, _ = librosa.pyin(y, fmin=FMIN, fmax=FMAX, sr=sr, frame_length=n_fft, hop_length=hop)
+    f0_mean, jitter, shimmer = 0.0, 0.0, 0.0
+    if f0 is not None:
+        min_len = min(len(f0), len(rms_row))
+        f0_slice, rms_slice = f0[:min_len], rms_row[:min_len]
+        voiced_mask = ~np.isnan(f0_slice)
+        voiced_f0 = f0_slice[voiced_mask]
+        if len(voiced_f0) > 1:
+            f0_mean = float(np.mean(voiced_f0))
+            periods = 1.0 / voiced_f0
+            jitter = float(np.mean(np.abs(np.diff(periods))) / (np.mean(periods) + 1e-7))
+            rms_voiced = rms_slice[voiced_mask]
+            if len(rms_voiced) > 1 and np.mean(rms_voiced) > 1e-7:
+                shimmer = float(np.mean(np.abs(np.diff(rms_voiced))) / (np.mean(rms_voiced) + 1e-7))
+    return jitter, shimmer, f0_mean
 
-    for lag in range(min_lag, upper + 1):
-        s = np.dot(
-            frame[:n - lag],
-            frame[lag:]
+
+class GPUFeatureExtractor:
+    """Batched PyTorch version of extract_features_55.
+
+    Input:  (B, 64000) float32 pre-processed waveforms
+    Output: (B, 55) float32 feature tensor
+    """
+
+    YIN_THR = 0.15  # CMND threshold for "voiced"
+
+    def __init__(self, device, sr=SR, n_fft=1024, hop=256, n_mfcc=N_MFCC, f0_backend="gpu"):
+        self.dev = device
+        self.sr = sr
+        self.n_fft = n_fft
+        self.hop = hop
+        self.n_mfcc = n_mfcc
+        self.f0_backend = f0_backend
+
+        self.window = torch.hann_window(n_fft, periodic=True, device=device)
+        mel_fb = librosa.filters.mel(sr=sr, n_fft=n_fft, n_mels=128, fmin=20, fmax=8000)  # (128, 513)
+        self.mel_fb = torch.from_numpy(mel_fb).float().to(device)
+        dct = scipy.fft.dct(np.eye(128), axis=0, type=2, norm="ortho")[:n_mfcc]           # (13, 128)
+        self.dct = torch.from_numpy(dct).float().to(device)
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+        self.freqs = torch.from_numpy(freqs).float().to(device)                           # (513,)
+        self.freqs3 = self.freqs[None, :, None]                                           # (1, 513, 1)
+
+        # Spectral-contrast band bins (same logic as librosa.feature.spectral_contrast, n_bands=6, fmin=100)
+        n_bands, quantile = 6, 0.02
+        octa = np.zeros(n_bands + 2)
+        octa[1:] = 100.0 * (2.0 ** np.arange(0, n_bands + 1))
+        self.bands = []
+        for k, (lo, hi) in enumerate(zip(octa[:-1], octa[1:])):
+            band = (freqs >= lo) & (freqs <= hi)
+            idx = np.flatnonzero(band)
+            if k > 0:
+                band[idx[0] - 1] = True
+            if k == n_bands:
+                band[idx[-1] + 1:] = True
+            sel = np.flatnonzero(band)
+            sub = sel[:-1] if k < n_bands else sel
+            q = int(max(np.rint(quantile * band.sum()), 1))
+            self.bands.append((torch.from_numpy(sub).long().to(device), q))
+
+    @staticmethod
+    def _power_to_db(S, amin=1e-10, top_db=80.0):
+        """librosa.power_to_db(ref=1.0, top_db=80) with one global max per item."""
+        log_spec = 10.0 * torch.log10(torch.clamp(S, min=amin))
+        ref_max = log_spec.flatten(1).amax(1).view(-1, *([1] * (S.dim() - 1)))
+        return torch.maximum(log_spec, ref_max - top_db)
+
+    def _yin(self, y):
+        """Batched YIN pitch tracker."""
+        B = y.shape[0]
+        n_fft, hop, sr = self.n_fft, self.hop, self.sr
+        W = n_fft // 2  # integration window (= pyin's win_length)
+        t_min = int(math.floor(sr / FMAX))
+        t_max = int(math.ceil(sr / FMIN))
+        fr = F.pad(y, (n_fft // 2, n_fft // 2)).unfold(-1, n_fft, hop)  # (B, T, n_fft)
+        T = fr.shape[1]
+        fr = fr.reshape(B * T, n_fft)
+        taus = torch.arange(t_max + 2, device=self.dev)                 # 0 .. t_max+1
+        nf2 = 2 * n_fft
+        A = torch.fft.rfft(fr[:, :W], n=nf2)
+        X = torch.fft.rfft(fr, n=nf2)
+        cross = torch.fft.irfft(A.conj() * X, n=nf2)[:, :t_max + 2]
+        cs = F.pad(torch.cumsum(fr * fr, dim=1), (1, 0))
+        d = cs[:, W:W + 1] + (cs[:, W + taus] - cs[:, taus]) - 2.0 * cross
+        d = d.clamp_min(0.0)
+        dsum = torch.cumsum(d[:, 1:], dim=1)
+        cmnd = torch.ones_like(d)
+        cmnd[:, 1:] = torch.where(
+            dsum > 1e-6,
+            d[:, 1:] * taus[1:] / dsum.clamp_min(1e-6),
+            torch.ones_like(dsum),
         )
 
-        norm = s / (n - lag)
+        rng = cmnd[:, t_min:t_max + 1]
+        below = rng < self.YIN_THR
+        has = below.any(1)
+        first = below.to(torch.int32).argmax(1)  # first lag under threshold
+        win = torch.arange(20, device=self.dev)
+        idx = (first[:, None] + win[None]).clamp_max(rng.shape[1] - 1)
+        dip = rng.gather(1, idx).argmin(1)       # bottom of that dip
+        ti = (t_min + first + dip).clamp(t_min, t_max)
+        c0 = cmnd.gather(1, ti[:, None])[:, 0]
+        cm = cmnd.gather(1, (ti - 1)[:, None])[:, 0]
+        cp = cmnd.gather(1, (ti + 1)[:, None])[:, 0]
+        denom = cm - 2.0 * c0 + cp
+        delta = torch.where(
+            denom.abs() > 1e-9,
+            0.5 * (cm - cp) / denom,
+            torch.zeros_like(denom),
+        ).clamp(-1.0, 1.0)
+        f0 = sr / (ti.float() + delta)
+        voiced = has & (f0 >= FMIN) & (f0 <= FMAX)
+        return f0.view(B, T), voiced.view(B, T)
 
-        if norm > best_val:
-            best_val = norm
-            best_lag = lag
+    def _voice_quality(self, y, rms):
+        """jitter / shimmer / f0_mean vectorised over the batch."""
+        f0, voiced = self._yin(y)
+        B, T = f0.shape
+        order = torch.sort((~voiced).to(torch.int32), dim=1, stable=True).indices
+        f0s, rs = f0.gather(1, order), rms.gather(1, order)
+        n = voiced.sum(1)
+        pos = torch.arange(T, device=self.dev)[None]
+        invf = (pos < n[:, None]).float()
+        nf = n.clamp_min(1).float()
+        dmask = (pos[:, :-1] < (n[:, None] - 1)).float()
+        nd = dmask.sum(1).clamp_min(1.0)
+        f0_mean = (f0s * invf).sum(1) / nf
+        per = 1.0 / f0s.clamp_min(1e-6)
+        mean_per = (per * invf).sum(1) / nf
+        jit = ((per[:, 1:] - per[:, :-1]).abs() * dmask).sum(1) / nd / (mean_per + 1e-7)
+        rms_mean = (rs * invf).sum(1) / nf
+        shim = ((rs[:, 1:] - rs[:, :-1]).abs() * dmask).sum(1) / nd / (rms_mean + 1e-7)
+        ok2 = n > 1
+        ok3 = ok2 & (rms_mean > 1e-7)
+        zero = torch.zeros_like(f0_mean)
+        return (
+            torch.where(ok2, jit, zero),
+            torch.where(ok3, shim, zero),
+            torch.where(ok2, f0_mean, zero),
+        )
 
-    if best_lag <= 0:
-        return None
+    @torch.no_grad()
+    def __call__(self, y):
+        y = y.to(self.dev, dtype=torch.float32)
+        n_fft, hop = self.n_fft, self.hop
+        S = torch.stft(
+            y, n_fft=n_fft, hop_length=hop, win_length=n_fft,
+            window=self.window, center=True, pad_mode="constant",
+            return_complex=True,
+        ).abs()  # (B, 513, T)
+        T = S.shape[-1]
 
-    confidence = best_val / (energy / n)
+        # MFCC (librosa: power -> mel -> dB(top_db=80) -> DCT-II ortho)
+        mel = torch.matmul(self.mel_fb, S ** 2)                # (B, 128, T)
+        mfcc = torch.matmul(self.dct, self._power_to_db(mel))  # (B, 13, T)
 
-    if confidence < 0.3:
-        return None
+        # Centroid / bandwidth / rolloff / flatness
+        tot = S.sum(1, keepdim=True)
+        Sn = torch.where(
+            tot > torch.finfo(torch.float32).tiny,
+            S / tot.clamp_min(1e-38),
+            torch.zeros_like(S),
+        )
+        cen = (self.freqs3 * Sn).sum(1)  # (B, T)
+        bw = ((Sn * (self.freqs3 - cen[:, None, :]).abs() ** 2).sum(1)).sqrt()
+        cum = torch.cumsum(S, dim=1)
+        first = (cum >= 0.85 * cum[:, -1:, :]).to(torch.int32).argmax(dim=1)
+        ro = self.freqs[first]           # (B, T)
+        St = torch.clamp(S ** 2, min=1e-10)
+        fl = torch.exp(torch.log(St).mean(1)) / St.mean(1)
 
-    return sample_rate / best_lag
+        # Spectral contrast (6 bands + residual = 7)
+        valley, peak = [], []
+        for sub, q in self.bands:
+            sb = torch.sort(S[:, sub, :], dim=1).values
+            valley.append(sb[:, :q].mean(1))
+            peak.append(sb[:, -q:].mean(1))
+        valley, peak = torch.stack(valley, 1), torch.stack(peak, 1)  # (B, 7, T)
+        con = self._power_to_db(peak) - self._power_to_db(valley)
 
+        # Zero-crossing rate
+        yp = F.pad(y, (n_fft // 2, n_fft // 2))
+        neg = yp < -1e-10
+        chg = (neg[:, 1:] != neg[:, :-1]).to(torch.int32)
+        csum = F.pad(torch.cumsum(chg, dim=1), (1, 0))
+        starts = torch.arange(T, device=self.dev) * hop
+        zcr = (csum[:, starts + n_fft - 1] - csum[:, starts]).float() / (n_fft - 1)  # (B, T)
 
-def magnitude_spectrum(windowed):
-    """
-    Match the JS magnitude spectrum behavior:
-    1024-point FFT -> 512 positive-frequency bins.
-    """
-    fft_result = rfft(windowed)
+        # RMS from the magnitude spectrogram (librosa.feature.rms(S=...))
+        x = S ** 2
+        x[:, 0, :] *= 0.5
+        if n_fft % 2 == 0:
+            x[:, -1, :] *= 0.5
+        rms = torch.sqrt(2.0 * x.sum(1) / (n_fft ** 2))  # (B, T)
 
-    magnitude = np.abs(fft_result)
-
-    # JS implementation uses 512 bins.
-    return magnitude[:512]
-
-
-def mean(arr):
-    if len(arr) == 0:
-        return 0.0
-
-    return float(np.mean(arr))
-
-
-def std(arr, m=None):
-    if len(arr) < 2:
-        return 0.0
-
-    if m is None:
-        m = mean(arr)
-
-    return float(
-        np.sqrt(
-            np.mean(
-                (np.asarray(arr) - m) ** 2
+        # Jitter / shimmer / f0
+        if self.f0_backend == "gpu":
+            jit, shim, f0m = self._voice_quality(y, rms)
+        else:
+            ynp, rnp = y.cpu().numpy(), rms.cpu().numpy()
+            vq = Parallel(n_jobs=-1)(
+                delayed(_pyin_vq_np)(ynp[i], rnp[i]) for i in range(len(ynp))
             )
-        )
-    )
+            vq = torch.tensor(vq, dtype=torch.float32, device=self.dev)
+            jit, shim, f0m = vq[:, 0], vq[:, 1], vq[:, 2]
+
+        ms = lambda a: torch.stack([a.mean(1), a.std(1, correction=0)], dim=1)
+        return torch.cat([
+            mfcc.mean(2), mfcc.std(2, correction=0),   # 13 + 13
+            ms(cen), ms(bw), ms(ro), ms(fl),           # 8
+            con.mean(2), con.std(2, correction=0),     # 7 + 7
+            ms(zcr), ms(rms),                          # 4
+            jit[:, None], shim[:, None], f0m[:, None], # 3
+        ], dim=1)                                      # (B, 55)
 
 
-def dct_type_ii(input_array, n_out):
-    """
-    Match JS DCT-II implementation:
-
-    sum(input[n] *
-        cos((pi / N) * (n + 0.5) * k))
-    """
-    x = np.asarray(input_array, dtype=np.float64)
-    N = len(x)
-
-    output = np.zeros(n_out, dtype=np.float64)
-
-    for k in range(n_out):
-        n = np.arange(N)
-
-        output[k] = np.sum(
-            x * np.cos(
-                (np.pi / N) * (n + 0.5) * k
-            )
-        )
-
-    return output
-
-
-def extract_features(samples, sample_rate):
-    samples = np.asarray(samples, dtype=np.float64)
-
-    if len(samples) == 0:
+def extract_features(samples, sample_rate=SR):
+    """Compatibility wrapper returning dict with vector, featureMap, and meta."""
+    y = np.asarray(samples, dtype=np.float32)
+    if len(y) == 0:
         return {
-            "vector": [0.0] * len(FEATURE_NAMES),
+            "vector": [0.0] * N_FEATURES,
             "featureMap": {},
-            "meta": {
-                "frames": 0,
-                "voicedFrames": 0,
-                "durationSec": 0.0,
-            },
+            "meta": {"frames": 0, "durationSec": 0.0},
         }
-
-    frames = frame_signal(samples)
-
-    window = hamming_window(FRAME_SIZE)
-
-    n_fft_bins = 512
-
-    mel_filters = build_mel_filterbank(
-        N_MEL,
-        n_fft_bins,
-        sample_rate,
-    )
-
-    centroids = []
-    flatness = []
-    rolloffs = []
-    bandwidths = []
-    zcrs = []
-    rmss = []
-    mfcc_frames = []
-    pitches = []
-
-    voiced_frames = 0
-    silent_frames = 0
-
-    hf_energy_total = 0.0
-    total_energy = 0.0
-
-    nyquist = sample_rate / 2.0
-    bin_hz = nyquist / n_fft_bins
-
-    hf_cutoff_bin = int(
-        np.floor(4000.0 / bin_hz)
-    )
-
-    for raw_frame in frames:
-
-        # -------------------------
-        # RMS + ZCR
-        # -------------------------
-
-        rms = np.sqrt(
-            np.mean(raw_frame * raw_frame)
-        )
-
-        zc = np.sum(
-            (
-                raw_frame[:-1] >= 0
-            ) != (
-                raw_frame[1:] >= 0
-            )
-        )
-
-        zc = zc / len(raw_frame)
-
-        rmss.append(float(rms))
-        zcrs.append(float(zc))
-
-        # Silence
-        if rms < SILENCE_RMS:
-            silent_frames += 1
-            continue
-
-        # -------------------------
-        # Window
-        # -------------------------
-
-        windowed = raw_frame * window
-
-        mag = magnitude_spectrum(windowed)
-
-        sum_mag = 0.0
-        sum_freq_mag = 0.0
-        log_sum = 0.0
-
-        cumulative = []
-
-        running = 0.0
-
-        for k in range(len(mag)):
-
-            freq = k * bin_hz
-
-            value = float(mag[k])
-
-            sum_mag += value
-
-            sum_freq_mag += freq * value
-
-            log_sum += np.log(
-                value + 1e-12
-            )
-
-            running += value
-
-            cumulative.append(running)
-
-            if k >= hf_cutoff_bin:
-                hf_energy_total += value
-
-            total_energy += value
-
-        # -------------------------
-        # Spectral centroid
-        # -------------------------
-
-        if sum_mag > 0:
-            centroid = (
-                sum_freq_mag / sum_mag
-            )
-        else:
-            centroid = 0.0
-
-        centroids.append(centroid)
-
-        # -------------------------
-        # Spectral flatness
-        # -------------------------
-
-        geo_mean = np.exp(
-            log_sum / len(mag)
-        )
-
-        arith_mean = (
-            sum_mag / len(mag)
-        )
-
-        if arith_mean > 0:
-            flatness_value = (
-                geo_mean / arith_mean
-            )
-        else:
-            flatness_value = 0.0
-
-        flatness.append(
-            flatness_value
-        )
-
-        # -------------------------
-        # Spectral rolloff
-        # -------------------------
-
-        rolloff_threshold = (
-            0.85 * running
-        )
-
-        rolloff_bin = len(mag) - 1
-
-        for k, value in enumerate(cumulative):
-            if value >= rolloff_threshold:
-                rolloff_bin = k
-                break
-
-        rolloffs.append(
-            rolloff_bin * bin_hz
-        )
-
-        # -------------------------
-        # Spectral bandwidth
-        # -------------------------
-
-        var_freq = 0.0
-
-        for k in range(len(mag)):
-            freq = k * bin_hz
-
-            var_freq += (
-                mag[k]
-                * (freq - centroid)
-                * (freq - centroid)
-            )
-
-        if sum_mag > 0:
-            bandwidth = np.sqrt(
-                var_freq / sum_mag
-            )
-        else:
-            bandwidth = 0.0
-
-        bandwidths.append(
-            bandwidth
-        )
-
-        # -------------------------
-        # MFCC
-        # -------------------------
-
-        mel_energies = np.zeros(
-            N_MEL,
-            dtype=np.float64
-        )
-
-        for m in range(N_MEL):
-            mel_energies[m] = np.log(
-                np.sum(
-                    mag * mel_filters[m]
-                ) + 1e-8
-            )
-
-        mfcc = dct_type_ii(
-            mel_energies,
-            N_MFCC
-        )
-
-        mfcc_frames.append(mfcc)
-
-        # -------------------------
-        # Pitch
-        # -------------------------
-
-        f0 = estimate_pitch(
-            raw_frame,
-            sample_rate
-        )
-
-        if f0 is not None:
-            pitches.append(f0)
-            voiced_frames += 1
-
-    # Match JS behavior
-    n_voiced_frames = max(
-        1,
-        len(centroids)
-    )
-
-    # -------------------------
-    # MFCC aggregate
-    # -------------------------
-
-    mfcc_means = np.zeros(
-        N_MFCC
-    )
-
-    mfcc_stds = np.zeros(
-        N_MFCC
-    )
-
-    if len(mfcc_frames) > 0:
-
-        mfcc_matrix = np.asarray(
-            mfcc_frames
-        )
-
-        for c in range(N_MFCC):
-
-            col = mfcc_matrix[:, c]
-
-            mfcc_means[c] = mean(col)
-
-            mfcc_stds[c] = std(
-                col,
-                mfcc_means[c]
-            )
-
-    # -------------------------
-    # Jitter
-    # -------------------------
-
-    jitter = 0.0
-
-    if len(pitches) > 1:
-
-        periods = (
-            1.0 /
-            np.asarray(pitches)
-        )
-
-        changes = (
-            np.abs(
-                periods[1:]
-                - periods[:-1]
-            )
-            / periods[:-1]
-        )
-
-        jitter = float(
-            np.mean(changes)
-        )
-
-    # -------------------------
-    # Shimmer
-    # -------------------------
-
-    shimmer = 0.0
-
-    if len(rmss) > 1:
-
-        total = 0.0
-        count = 0
-
-        for i in range(1, len(rmss)):
-
-            if rmss[i - 1] > SILENCE_RMS:
-
-                total += (
-                    abs(
-                        rmss[i]
-                        - rmss[i - 1]
-                    )
-                    / rmss[i - 1]
-                )
-
-                count += 1
-
-        if count > 0:
-            shimmer = total / count
-
-    total_frames = max(
-        1,
-        len(frames)
-    )
-
-    # -------------------------
-    # Feature map
-    # -------------------------
-
-    feature_map = {
-
-        "spectralCentroidMean":
-            mean(centroids),
-
-        "spectralCentroidStd":
-            std(centroids),
-
-        "spectralFlatnessMean":
-            mean(flatness),
-
-        "spectralFlatnessStd":
-            std(flatness),
-
-        "spectralRolloffMean":
-            mean(rolloffs),
-
-        "spectralRolloffStd":
-            std(rolloffs),
-
-        "spectralBandwidthMean":
-            mean(bandwidths),
-
-        "spectralBandwidthStd":
-            std(bandwidths),
-
-        "zcrMean":
-            mean(zcrs),
-
-        "zcrStd":
-            std(zcrs),
-
-        "rmsMean":
-            mean(rmss),
-
-        "rmsStd":
-            std(rmss),
-
-        "pitchMean":
-            mean(pitches),
-
-        "pitchStd":
-            std(pitches),
-
-        "pitchVoicedRatio":
-            voiced_frames / n_voiced_frames,
-
-        "jitter":
-            jitter,
-
-        "shimmer":
-            shimmer,
-
-        "hfEnergyRatio":
-            (
-                hf_energy_total /
-                total_energy
-                if total_energy > 0
-                else 0.0
-            ),
-
-        "silenceRatio":
-            silent_frames /
-            total_frames,
-    }
-
-    for i in range(N_MFCC):
-
-        feature_map[
-            f"mfcc{i + 1}Mean"
-        ] = float(
-            mfcc_means[i]
-        )
-
-        feature_map[
-            f"mfcc{i + 1}Std"
-        ] = float(
-            mfcc_stds[i]
-        )
-
-    # -------------------------
-    # Ordered 45-D vector
-    # -------------------------
-
-    vector = []
-
-    for name in FEATURE_NAMES:
-
-        value = feature_map.get(
-            name,
-            0.0
-        )
-
-        if np.isfinite(value):
-            vector.append(
-                float(value)
-            )
-        else:
-            vector.append(0.0)
-
+    if sample_rate != SR:
+        y = librosa.resample(y, orig_sr=sample_rate, target_sr=SR).astype(np.float32)
+    y_proc = preprocess_audio(y, is_train=False)
+    vec = extract_features_55(y_proc, sr=SR)
     return {
-        "vector": vector,
-        "featureMap": feature_map,
-        "meta": {
-            "frames": len(frames),
-            "voicedFrames": voiced_frames,
-            "durationSec":
-                len(samples) /
-                sample_rate,
-        },
+        "vector": vec.tolist(),
+        "featureMap": dict(zip(FEATURE_NAMES, [float(x) for x in vec])),
+        "meta": {"frames": int(math.ceil(len(y_proc) / 256)), "durationSec": float(len(y) / SR)},
     }
